@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>laptop sonar</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace; }
+  body { display: flex; flex-direction: column; padding: 16px; gap: 10px; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  h1 { margin: 0; font-size: 12px; font-weight: 400; letter-spacing: .15em; text-transform: uppercase; opacity: .7; }
+  #status { opacity: .55; max-width: 60ch; }
+  .btns { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  button { background: #000; color: #fff; border: 1px solid #555; padding: 5px 10px;
+    font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #fff; }
+  button:disabled { opacity: .3; cursor: default; }
+  .tabs { display: flex; gap: 0; border: 1px solid #555; width: max-content; }
+  .tabs button { border: 0; border-right: 1px solid #555; padding: 4px 14px; opacity: .6; }
+  .tabs button:last-child { border-right: 0; }
+  .tabs button.on { background: #fff; color: #000; opacity: 1; }
+  #readout { text-align: center; padding: 2px 0 0; }
+  #big { font-size: 64px; line-height: 1; letter-spacing: .05em; }
+  #big small { font-size: 18px; opacity: .6; letter-spacing: 0; }
+  #sub { font-size: 11px; letter-spacing: .3em; opacity: .6; height: 16px; text-transform: uppercase; }
+  #stage { position: relative; flex: 1; min-height: 160px; border: 1px solid #222; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .box { position: relative; border: 1px solid #222; }
+  #cal { height: 150px; }
+  #profBox { height: 90px; }
+  .hidden { display: none !important; }
+  .row { display: flex; gap: 18px; opacity: .55; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>laptop sonar</h1>
+    <div id="status">press start. turn volume to ~60% and stay quiet for the first few seconds.</div>
+  </div>
+  <div class="btns">
+    <button id="start">start</button>
+    <button id="rebase" disabled>re-zero</button>
+    <button id="recal" disabled>recalibrate</button>
+    <button id="stop" disabled>stop</button>
+  </div>
+</header>
+
+<div class="tabs">
+  <button id="tab-range" data-mode="range">Range</button>
+  <button id="tab-doppler" data-mode="doppler" class="on">Doppler</button>
+</div>
+
+<div id="readout">
+  <div id="big">–<small> m/s</small></div>
+  <div id="sub">&nbsp;</div>
+</div>
+
+<div id="cal" class="box hidden"><canvas id="calCanvas"></canvas></div>
+<div id="profBox" class="box hidden"><canvas id="prof"></canvas></div>
+<div id="stage"><canvas id="wf"></canvas></div>
+<div class="row">
+  <span id="info-freq">tone: –</span>
+  <span id="info-res">resolution: –</span>
+  <span id="info-sr">sample rate: –</span>
+  <span id="info-wall"></span>
+  <label>sensitivity <input id="sens" type="range" min="4" max="24" value="10"> <span id="sensv">10 dB</span></label>
+  <label>chirp volume <input id="cvol" type="range" min="2" max="40" value="15"> <span id="cvolv">0.15</span></label>
+</div>
+
+<script src="dsp.js"></script>
+<script>
+(() => {
+  const D = SonarDSP;
+  const $ = id => document.getElementById(id);
+
+  // ---- shared ----
+  const FFT = 16384;              // analyser size (also the range-mode window)
+  const CAND = [];                // tones tried during calibration
+  for (let f = 17000; f <= 22000; f += 500) CAND.push(f);
+
+  // ---- doppler ----
+  const SPAN_HZ = 700, GUARD_BINS = 5, VMAX = 1.5;
+
+  // ---- range ----
+  const P = 2048, L = 1024, K = FFT / P;   // period, chirp length, periods averaged
+  const RANGE_BW = 2000;                   // chirp sweep width (Hz) -> ~8.6 cm resolution
+  const DMAX = 4;                          // metres shown
+  const M = Math.round(2 * DMAX / D.C * 48000);   // lags covering DMAX
+  const MINLAG = 56;                       // ignore the first ~20 cm (direct-path leakage)
+
+  let ac, stream, analyser, osc, gain, chirpGain, chirpSrc, db, tbuf;
+  let mode = 'doppler', runId = 0, calibrated = false, calResults = [];
+  let f0 = 19000, binHz = 0, carrierBin = 0, lo = 0, hi = 0;
+  let base;                                // doppler baseline (dB per bin)
+  let tpl, baseR, chirpBand = [19000, 21000];   // range template + baseline
+  let opt = { guard: GUARD_BINS, thresh: 10 };
+  let smooth = null, lastSeen = 0;
+  let chirpVol = 0.15;                     // quieter = less audible buzz (slider below)
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const status = t => $('status').textContent = t;
+  const dpr = () => window.devicePixelRatio || 1;
+
+  // ---------- audio setup ----------
+  async function setup() {
+    ac = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    // Turn off the browser's voice processing: it would erase our tone as "echo".
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+      channelCount: 1
+    }});
+    const src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser();
+    analyser.fftSize = FFT;
+    analyser.smoothingTimeConstant = 0;
+    analyser.minDecibels = -160; analyser.maxDecibels = 0;
+    src.connect(analyser);               // mic -> analyser only (never to speakers)
+    gain = ac.createGain(); gain.gain.value = 0;
+    osc = ac.createOscillator(); osc.type = 'sine'; osc.frequency.value = 18000;
+    osc.connect(gain).connect(ac.destination);
+    osc.start();
+    chirpGain = ac.createGain(); chirpGain.gain.value = 0;
+    chirpGain.connect(ac.destination);
+    db = new Float32Array(analyser.frequencyBinCount);
+    tbuf = new Float32Array(FFT);
+    binHz = ac.sampleRate / FFT;
+    const s = stream.getAudioTracks()[0].getSettings();
+    $('info-sr').textContent = `sample rate: ${ac.sampleRate} Hz` +
+      (s.echoCancellation === false ? '' : ' (warning: echo cancellation still on!)');
+  }
+
+  function setTone(f, level) {
+    const t = ac.currentTime;
+    osc.frequency.setValueAtTime(f, t);
+    gain.gain.cancelScheduledValues(t);
+    gain.gain.setTargetAtTime(level, t, 0.03);   // soft ramp, no click
+  }
+  function setChirpLevel(level) {
+    const t = ac.currentTime;
+    chirpGain.gain.cancelScheduledValues(t);
+    chirpGain.gain.setTargetAtTime(level, t, 0.03);
+  }
+  function startChirp() {
+    stopChirp();
+    // taper = 1: the whole chirp is a smooth hump, so no sharp edges to click.
+    const wave = D.makeChirp(ac.sampleRate, chirpBand[0], chirpBand[1], L, P, 1);
+    tpl = D.makeTemplate(wave);
+    const buf = ac.createBuffer(1, P, ac.sampleRate);
+    buf.copyToChannel(wave, 0);
+    chirpSrc = ac.createBufferSource();
+    chirpSrc.buffer = buf; chirpSrc.loop = true;
+    chirpSrc.connect(chirpGain);
+    chirpSrc.start();
+    setChirpLevel(chirpVol);
+  }
+  function stopChirp() {
+    if (!chirpSrc) return;
+    setChirpLevel(0);
+    const s = chirpSrc; chirpSrc = null;
+    setTimeout(() => { try { s.stop(); } catch (e) {} }, 200);
+  }
+
+  function grab() { analyser.getFloatFrequencyData(db); return db; }
+
+  // ---------- calibration ----------
+  async function calibrate(id) {
+    const results = [];
+    $('cal').classList.remove('hidden'); resizeCanvases();
+    for (const f of CAND) {
+      if (id !== runId) return null;
+      status(`calibrating… testing ${(f / 1000).toFixed(1)} kHz`);
+      setTone(f, 0.3);
+      await sleep(FFT / ac.sampleRate * 1000 + 250);       // let the FFT window fill
+      let peakSum = 0, floorSum = 0; const N = 6;
+      for (let k = 0; k < N; k++) {
+        grab();
+        const c = Math.round(f / binHz);
+        const p = D.findPeak(db, c, 3);
+        peakSum += db[p];
+        floorSum += D.medianExcluding(db, Math.round(15000 / binHz), Math.round(23500 / binHz), c, Math.round(300 / binHz));
+        await sleep(60);
+      }
+      results.push({ f, snr: (peakSum - floorSum) / N });
+      drawCal(results);
+    }
+    setTone(18000, 0);
+    // Doppler tone: prefer inaudible (>=18 kHz) with a small bonus.
+    let best = results[0], bestScore = -Infinity;
+    for (const r of results) {
+      const score = r.snr + (r.f >= 18000 ? 6 : 0);
+      if (score > bestScore) { bestScore = score; best = r; }
+    }
+    // Chirp band: the RANGE_BW-wide window where the speaker+mic work best on average.
+    let bandBest = null, bandScore = -Infinity;
+    for (const r of results) {
+      const f1 = r.f, f2 = r.f + RANGE_BW;
+      if (f1 < 18500) continue;                              // keep the whole sweep out of audible range
+      const inside = results.filter(x => x.f >= f1 && x.f <= f2);
+      if (inside.length < RANGE_BW / 500 + 1) continue;     // window must be fully measured
+      const score = inside.reduce((a, x) => a + x.snr, 0) / inside.length;
+      if (score > bandScore) { bandScore = score; bandBest = [f1, f2]; }
+    }
+    chirpBand = bandBest || [19000, 21000];
+    drawCal(results, best.f, chirpBand);
+    calResults = results;
+    return best;
+  }
+
+  function drawCal(results, pick, band) {
+    const cv = $('calCanvas'), g = cv.getContext('2d');
+    const W = cv.width, H = cv.height, r1 = dpr();
+    g.clearRect(0, 0, W, H);
+    const pad = 24, bw = (W - pad * 2) / CAND.length;
+    const maxSnr = Math.max(40, ...results.map(r => r.snr));
+    g.font = `${11 * r1}px ui-monospace, Menlo, monospace`;
+    g.fillStyle = '#888';
+    g.fillText('speaker→mic signal strength per tone (dB above noise floor)' +
+      (band ? `   ·   chirp band ${band[0] / 1000}–${band[1] / 1000} kHz (outlined)` : ''), pad, 14 * r1);
+    results.forEach((r, i) => {
+      const h = Math.max(1, (Math.max(0, r.snr) / maxSnr) * (H - 56 * r1));
+      const x = pad + i * bw;
+      g.fillStyle = r.f === pick ? '#fff' : '#666';
+      g.fillRect(x + 3, H - 20 * r1 - h, bw - 6, h);
+      g.fillStyle = '#888';
+      g.fillText((r.f / 1000).toFixed(1), x + 3, H - 6 * r1);
+      g.fillText(Math.round(r.snr), x + 3, H - 24 * r1 - h);
+    });
+    if (band) {
+      const i1 = CAND.indexOf(band[0]), i2 = CAND.indexOf(band[1]);
+      if (i1 >= 0 && i2 >= 0) {
+        g.strokeStyle = '#fff'; g.setLineDash([4 * r1, 3 * r1]);
+        g.strokeRect(pad + i1 * bw + 1, 22 * r1, (i2 - i1 + 1) * bw - 2, H - 30 * r1);
+        g.setLineDash([]);
+      }
+    }
+  }
+
+  // ---------- baselines ("nothing is moving") ----------
+  async function rezero(id, seconds = 2) {
+    base = new Float32Array(db.length).fill(-160);
+    const acc = new Float32Array(db.length); let n = 0;
+    const t0 = performance.now();
+    while (performance.now() - t0 < seconds * 1000) {
+      if (id !== runId) return false;
+      grab();
+      for (let i = lo; i <= hi; i++) acc[i] += db[i];
+      n++;
+      await sleep(40);
+    }
+    for (let i = lo; i <= hi; i++) base[i] = acc[i] / n + 3;
+    return true;
+  }
+
+  // Range baseline: average *power* of the echo profile over the empty room.
+  async function rezeroRange(id, seconds = 2) {
+    const acc = new Float64Array(M); let n = 0;
+    const t0 = performance.now();
+    while (performance.now() - t0 < seconds * 1000) {
+      if (id !== runId) return false;
+      const { prof } = currentProfile();
+      for (let i = 0; i < M; i++) acc[i] += Math.pow(10, prof[i] / 10);
+      n++;
+      await sleep(40);
+    }
+    baseR = new Float32Array(M);
+    for (let i = 0; i < M; i++) baseR[i] = 10 * Math.log10(acc[i] / n) + 3;
+    return true;
+  }
+
+  function currentProfile() {
+    analyser.getFloatTimeDomainData(tbuf);
+    return D.profile(D.envelope(D.foldSignal(tbuf, P, K), tpl), M);
+  }
+
+  // ---------- drawing ----------
+  const wf = $('wf'), wg = wf.getContext('2d');
+  const pc = $('prof'), pg = pc.getContext('2d');
+  function resizeCanvases() {
+    for (const cv of [wf, $('calCanvas'), pc]) {
+      const r = cv.getBoundingClientRect();
+      const w = Math.max(1, Math.round(r.width * dpr()));
+      const h = Math.max(1, Math.round(r.height * dpr()));
+      if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    }
+    drawAxes();
+  }
+  const mono = px => `${px * dpr()}px ui-monospace, Menlo, monospace`;
+
+  // doppler: x = time, y = speed.   range: x = distance, y = time (newest at top).
+  const yFor = v => wf.height / 2 - (v / VMAX) * (wf.height / 2 - 14);
+  const xFor = d => (d / DMAX) * wf.width;
+  const DGRID = [0.5, 1, 1.5, 2, 2.5, 3, 3.5];
+
+  function gridDoppler(x0, w) {
+    wg.strokeStyle = '#222'; wg.lineWidth = 1;
+    for (const v of [-1, -0.5, 0, 0.5, 1]) {
+      const y = Math.round(yFor(v)) + .5;
+      wg.beginPath(); wg.moveTo(x0, y); wg.lineTo(x0 + w, y); wg.stroke();
+    }
+  }
+  function gridRange(y0, h) {
+    wg.strokeStyle = '#222'; wg.lineWidth = 1;
+    for (const d of DGRID) {
+      const x = Math.round(xFor(d)) + .5;
+      wg.beginPath(); wg.moveTo(x, y0); wg.lineTo(x, y0 + h); wg.stroke();
+    }
+  }
+  function drawAxes() {
+    wg.fillStyle = '#000'; wg.fillRect(0, 0, wf.width, wf.height);
+    wg.fillStyle = '#555'; wg.font = mono(10);
+    if (mode === 'doppler') {
+      gridDoppler(0, wf.width);
+      for (const v of [-1, -0.5, 0, 0.5, 1])
+        wg.fillText((v > 0 ? '+' : '') + v.toFixed(1) + ' m/s', 6, yFor(v) - 3);
+      wg.fillText('toward ↑', wf.width - 70 * dpr(), 14 * dpr());
+      wg.fillText('away ↓', wf.width - 70 * dpr(), wf.height - 6 * dpr());
+    } else {
+      gridRange(0, wf.height);
+      for (const d of DGRID) wg.fillText(d.toFixed(1) + ' m', xFor(d) + 4, wf.height - 6 * dpr());
+      wg.fillText('now ↑', 6, 14 * dpr());
+    }
+  }
+
+  function scrollDoppler(points) {
+    const dx = Math.max(1, Math.round(2 * dpr()));
+    wg.drawImage(wf, -dx, 0);
+    wg.fillStyle = '#000'; wg.fillRect(wf.width - dx, 0, dx, wf.height);
+    gridDoppler(wf.width - dx, dx);
+    const r = Math.max(1, dpr());
+    for (const p of points) {
+      if (Math.abs(p.v) > VMAX) continue;
+      const a = Math.min(1, 0.25 + (p.rise - opt.thresh) / 25);
+      wg.fillStyle = `rgba(255,255,255,${a.toFixed(2)})`;
+      wg.fillRect(wf.width - r * 2, yFor(p.v) - r / 2 + (Math.random() - .5) * 2, r * 1.6, r * 1.6);
+    }
+  }
+  function scrollRange(points) {
+    const dy = Math.max(1, Math.round(2 * dpr()));
+    wg.drawImage(wf, 0, dy);
+    wg.fillStyle = '#000'; wg.fillRect(0, 0, wf.width, dy);
+    gridRange(0, dy);
+    const r = Math.max(1, dpr());
+    for (const p of points) {
+      if (p.d > DMAX) continue;
+      const a = Math.min(1, 0.25 + (p.rise - opt.thresh) / 25);
+      wg.fillStyle = `rgba(255,255,255,${a.toFixed(2)})`;
+      wg.fillRect(xFor(p.d), (Math.random() - .5) * 1 + dy / 2, r * 1.6, r * 1.6);
+    }
+  }
+
+  // live echo profile (white) over the empty-room baseline (grey)
+  function drawProfile(prof) {
+    const W = pc.width, H = pc.height;
+    pg.fillStyle = '#000'; pg.fillRect(0, 0, W, H);
+    let min = Infinity, max = -Infinity;
+    for (let i = MINLAG; i < M; i++) {
+      min = Math.min(min, baseR[i], prof[i]); max = Math.max(max, baseR[i], prof[i]);
+    }
+    const span = Math.max(20, max - min);
+    const x = i => (i / (M - 1)) * W, y = v => H - 4 * dpr() - ((v - min) / span) * (H - 12 * dpr());
+    pg.strokeStyle = '#222'; pg.lineWidth = 1;
+    for (const d of DGRID) { const gx = Math.round(xFor(d) * W / wf.width) + .5;
+      pg.beginPath(); pg.moveTo(gx, 0); pg.lineTo(gx, H); pg.stroke(); }
+    for (const [arr, col] of [[baseR, '#666'], [prof, '#fff']]) {
+      pg.strokeStyle = col; pg.beginPath();
+      for (let i = MINLAG; i < M; i++) { const px = x(i), py = y(arr[i]); i === MINLAG ? pg.moveTo(px, py) : pg.lineTo(px, py); }
+      pg.stroke();
+    }
+    pg.fillStyle = '#555'; pg.font = mono(10);
+    pg.fillText('echo strength vs distance  (grey = empty room, white = now)', 6, 12 * dpr());
+  }
+
+  // ---------- readout ----------
+  function showReading(val) {
+    const now = performance.now();
+    if (val !== null) { smooth = smooth === null ? val : smooth * 0.5 + val * 0.5; lastSeen = now; }
+    if (smooth !== null && now - lastSeen < 350) {
+      if (mode === 'doppler') {
+        $('big').innerHTML = `${Math.abs(smooth).toFixed(2)}<small> m/s</small>`;
+        $('sub').textContent = Math.abs(smooth) < 0.04 ? '' : (smooth > 0 ? 'toward' : 'away');
+      } else {
+        $('big').innerHTML = `${smooth.toFixed(2)}<small> m</small>`;
+        $('sub').textContent = 'strongest change';
+      }
+    } else { smooth = null; clearReading(); }
+  }
+  function clearReading() {
+    $('big').innerHTML = mode === 'doppler' ? `–<small> m/s</small>` : `–<small> m</small>`;
+    $('sub').innerHTML = '&nbsp;';
+  }
+
+  // ---------- main loops ----------
+  function dopplerLoop(id) {
+    if (id !== runId || mode !== 'doppler') return;
+    grab();
+    carrierBin = D.findPeak(db, Math.round(f0 / binHz), 6);
+    const fc = carrierBin * binHz;
+    const res = D.detect(db, base, lo, hi, carrierBin, binHz, fc, opt);
+    scrollDoppler(res.points);
+    showReading(res.v);
+    requestAnimationFrame(() => dopplerLoop(id));
+  }
+
+  function rangeLoop(id) {
+    if (id !== runId || mode !== 'range') return;
+    const { prof } = currentProfile();
+    const res = D.detectRange(prof, baseR, MINLAG, opt.thresh, ac.sampleRate);
+    drawProfile(prof);
+    scrollRange(res.points);
+    showReading(res.best ? res.best.d : null);
+    requestAnimationFrame(() => rangeLoop(id));
+  }
+
+  // ---------- flow ----------
+  function applyModeUI() {
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+    $('profBox').classList.toggle('hidden', mode !== 'range');
+    $('info-wall').textContent = '';
+    smooth = null; clearReading();
+    resizeCanvases();
+  }
+
+  async function startMode(id) {
+    applyModeUI();
+    if (mode === 'doppler') {
+      stopChirp();
+      binHz = ac.sampleRate / FFT;
+      lo = Math.round((f0 - SPAN_HZ) / binHz); hi = Math.round((f0 + SPAN_HZ) / binHz);
+      $('info-freq').textContent = `tone: ${(f0 / 1000).toFixed(1)} kHz`;
+      $('info-res').textContent = `resolution: ${(binHz * D.C / (2 * f0)).toFixed(3)} m/s per bin`;
+      setTone(f0, 0.3);
+      await sleep(FFT / ac.sampleRate * 1000 + 300);
+      status('hold still… measuring the empty room');
+      if (!await rezero(id)) return;
+      status('listening. wave your hand toward and away from the laptop.');
+      dopplerLoop(id);
+    } else {
+      setTone(f0, 0);
+      startChirp();
+      const bw = chirpBand[1] - chirpBand[0];
+      $('info-freq').textContent = `chirp: ${chirpBand[0] / 1000}–${chirpBand[1] / 1000} kHz`;
+      $('info-res').textContent = `resolution: ${(D.C / (2 * bw) * 100).toFixed(1)} cm · range ${DMAX} m`;
+      await sleep(FFT / ac.sampleRate * 1000 + 400);
+      status('hold still… measuring the empty room (walls, desk, you)');
+      if (!await rezeroRange(id)) return;
+      const wall = D.strongestStatic(baseR, 150, 12, ac.sampleRate);
+      $('info-wall').textContent = wall ? `strongest static reflector: ${wall.toFixed(1)} m (experimental)` : '';
+      status('listening. move your hand or walk around in front of the laptop.');
+      rangeLoop(id);
+    }
+  }
+
+  async function run() {
+    const id = ++runId;
+    $('start').disabled = true;
+    ['rebase', 'recal', 'stop'].forEach(b => $(b).disabled = false);
+    try {
+      if (!ac) { status('asking for the microphone…'); await setup(); }
+      if (ac.state === 'suspended') await ac.resume();
+      stopChirp();
+      const best = await calibrate(id);
+      if (!best) return;
+      calibrated = true;
+      f0 = best.f;
+      const warn = best.snr < 12 ? ' — weak. try more volume, or the speaker may roll off up here.' :
+                   best.f < 18000 ? ' — some people can hear this.' : '';
+      status(`picked ${(f0 / 1000).toFixed(1)} kHz (${best.snr.toFixed(0)} dB over noise)${warn}`);
+      await sleep(1200);
+      $('cal').classList.add('hidden');
+      await startMode(id);
+    } catch (e) {
+      console.error(e);
+      status('error: ' + (e.message || e));
+      $('start').disabled = false;
+    }
+  }
+
+  function stopAll() {
+    runId++;
+    if (gain) setTone(f0, 0);
+    stopChirp();
+    ['rebase', 'recal', 'stop'].forEach(b => $(b).disabled = true);
+    $('start').disabled = false;
+    status('stopped.');
+  }
+
+  async function switchMode(m) {
+    if (m === mode && calibrated) return;
+    mode = m;
+    if (!calibrated || $('start').disabled === false) { applyModeUI(); drawAxes(); return; }  // not running yet
+    const id = ++runId;
+    try { await startMode(id); } catch (e) { console.error(e); status('error: ' + (e.message || e)); }
+  }
+
+  $('start').onclick = run;
+  $('recal').onclick = run;
+  $('rebase').onclick = async () => {
+    const id = ++runId;
+    status('hold still… re-zeroing');
+    if (mode === 'doppler') { if (await rezero(id)) { status('listening.'); dopplerLoop(id); } }
+    else if (await rezeroRange(id)) { status('listening.'); rangeLoop(id); }
+  };
+  $('stop').onclick = stopAll;
+  $('sens').oninput = e => { opt.thresh = +e.target.value; $('sensv').textContent = e.target.value + ' dB'; };
+  $('cvol').oninput = e => {
+    chirpVol = e.target.value / 100; $('cvolv').textContent = chirpVol.toFixed(2);
+    if (chirpSrc) setChirpLevel(chirpVol);
+  };
+  document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => switchMode(b.dataset.mode));
+  addEventListener('resize', resizeCanvases);
+  applyModeUI();
+})();
+</script>
+</body>
+</html>
